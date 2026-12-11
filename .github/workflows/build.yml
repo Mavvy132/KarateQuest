@@ -39,19 +39,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
-      - uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.5'
-      - name: Install Android SDK pieces
-        run: |
-          SDK="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
-          export PATH="$SDK/cmdline-tools/latest/bin:$SDK/tools/bin:$SDK/platform-tools:$PATH"
-          yes | sdkmanager --licenses > /dev/null 2>&1 || true
-          sdkmanager --install "platforms;android-34" "build-tools;34.0.0" || true
+
       - name: Work out the Pages URL
         id: url
         run: |
@@ -59,42 +52,36 @@ jobs:
           OWNER="${REPO%%/*}"
           NAME="${REPO##*/}"
           echo "page=https://${OWNER}.github.io/${NAME}/" >> "$GITHUB_OUTPUT"
-      - name: Create launcher app project
+
+      - name: Build APK with the SDK tools directly
+        env:
+          APP_URL: ${{ steps.url.outputs.page }}
         run: |
-          mkdir -p kqapp/app/src/main/java/com/karatequest/app
-          cd kqapp
-          cat > settings.gradle <<'EOT'
-          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
-          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
-          rootProject.name = "KarateQuest"
-          include ':app'
-          EOT
-          cat > build.gradle <<'EOT'
-          plugins { id 'com.android.application' version '8.2.2' apply false }
-          EOT
-          cat > gradle.properties <<'EOT'
-          org.gradle.jvmargs=-Xmx2048m
-          android.useAndroidX=false
-          EOT
-          cat > app/build.gradle <<'EOT'
-          plugins { id 'com.android.application' }
-          android {
-              namespace 'com.karatequest.app'
-              compileSdk 34
-              defaultConfig {
-                  applicationId 'com.karatequest.app'
-                  minSdk 29
-                  targetSdk 32
-                  versionCode 1
-                  versionName '1.0'
-                  resValue "string", "app_url", (project.findProperty("appUrl") ?: "https://example.com/")
-              }
-              compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
-          }
-          EOT
-          cat > app/src/main/AndroidManifest.xml <<'EOT'
+          set -eux
+          SDK="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          export PATH="$SDK/cmdline-tools/latest/bin:$SDK/platform-tools:$PATH"
+
+          # Android 34 platform + build-tools (already on the runner, install to be sure)
+          if [ ! -d "$SDK/platforms/android-34" ]; then
+            yes | sdkmanager --licenses > /dev/null 2>&1 || true
+            sdkmanager --install "platforms;android-34" "build-tools;34.0.0" || true
+          fi
+
+          BT="$(find "$SDK/build-tools" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -1)"
+          PLATFORM="$SDK/platforms/android-34"
+          test -f "$PLATFORM/android.jar"
+          test -x "$BT/aapt2"
+          "$BT/aapt2" version || true
+          "$BT/d8" --version || true
+
+          W="$RUNNER_TEMP/kq"
+          rm -rf "$W"; mkdir -p "$W/src/com/karatequest/app" "$W/classes" "$W/dex"
+
+          cat > "$W/AndroidManifest.xml" <<'EOT'
           <?xml version="1.0" encoding="utf-8"?>
-          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+              package="com.karatequest.app">
+              <uses-permission android:name="android.permission.INTERNET"/>
               <application android:label="Karate Quest" android:allowBackup="false">
                   <activity android:name=".LaunchActivity" android:exported="true"
                       android:theme="@android:style/Theme.NoDisplay">
@@ -106,38 +93,79 @@ jobs:
               </application>
           </manifest>
           EOT
-          cat > app/src/main/java/com/karatequest/app/LaunchActivity.java <<'EOT'
+
+          cat > "$W/src/com/karatequest/app/LaunchActivity.java" <<'EOT'
           package com.karatequest.app;
+
           import android.app.Activity;
           import android.content.Intent;
           import android.net.Uri;
           import android.os.Bundle;
+
           public class LaunchActivity extends Activity {
+              private static final String APP_URL = "__APP_URL__";
+
               @Override
               protected void onCreate(Bundle b) {
                   super.onCreate(b);
                   try {
-                      Intent i = new Intent(Intent.ACTION_VIEW, Uri.parse(getString(R.string.app_url)));
+                      Intent i = new Intent(Intent.ACTION_VIEW, Uri.parse(APP_URL));
                       i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                       startActivity(i);
-                  } catch (Exception e) { }
+                  } catch (Exception e) {
+                  }
                   finish();
               }
           }
           EOT
-      - name: Build APK
-        working-directory: kqapp
-        run: gradle assembleDebug --stacktrace -PappUrl="${{ steps.url.outputs.page }}"
+
+          sed -i "s|__APP_URL__|${APP_URL}|g" "$W/src/com/karatequest/app/LaunchActivity.java"
+          grep -n "APP_URL =" "$W/src/com/karatequest/app/LaunchActivity.java"
+
+          javac -source 8 -target 8 -Xlint:-options \
+            -bootclasspath "$PLATFORM/android.jar" \
+            -d "$W/classes" \
+            "$W/src/com/karatequest/app/LaunchActivity.java"
+
+          "$BT/d8" --lib "$PLATFORM/android.jar" --min-api 29 \
+            --output "$W/dex" \
+            $(find "$W/classes" -name '*.class')
+
+          "$BT/aapt2" link -o "$W/unsigned.apk" \
+            -I "$PLATFORM/android.jar" \
+            --manifest "$W/AndroidManifest.xml" \
+            --min-sdk-version 29 --target-sdk-version 32 \
+            --version-code 1 --version-name "1.0"
+
+          ( cd "$W/dex" && zip -q "$W/unsigned.apk" classes.dex )
+
+          "$BT/zipalign" -f -p 4 "$W/unsigned.apk" "$W/aligned.apk"
+
+          keytool -genkeypair -noprompt \
+            -keystore "$W/debug.keystore" -storepass android -keypass android \
+            -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=Android Debug,O=Android,C=US"
+
+          "$BT/apksigner" sign \
+            --ks "$W/debug.keystore" --ks-pass pass:android --key-pass pass:android \
+            --out "$RUNNER_TEMP/KarateQuest.apk" "$W/aligned.apk"
+
+          "$BT/apksigner" verify --print-certs "$RUNNER_TEMP/KarateQuest.apk"
+          unzip -l "$RUNNER_TEMP/KarateQuest.apk"
+          ls -l "$RUNNER_TEMP/KarateQuest.apk"
+
       - name: Keep the APK as a run artifact
         uses: actions/upload-artifact@v4
         with:
           name: KarateQuest-apk
-          path: kqapp/app/build/outputs/apk/debug/app-debug.apk
+          path: ${{ runner.temp }}/KarateQuest.apk
+
       - name: Publish APK to a Release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          cp kqapp/app/build/outputs/apk/debug/app-debug.apk KarateQuest.apk
+          set -eux
+          cp "$RUNNER_TEMP/KarateQuest.apk" .
           gh release view latest >/dev/null 2>&1 || gh release create latest --title "Karate Quest APK" --notes "Download KarateQuest.apk"
           gh release upload latest KarateQuest.apk --clobber
